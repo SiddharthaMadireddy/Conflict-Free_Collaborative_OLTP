@@ -28,6 +28,7 @@ from crdtengine.types import (
     FKSchema,
     FkPolicy,
 )
+from crdtengine.types.schema import build_schemas
 from crdtengine.errors import (
     CrdtError,
     ClockDriftError,
@@ -68,6 +69,7 @@ __all__ = [
     "TableSchema",
     "FKSchema",
     "FkPolicy",
+    "build_schemas",
     "CrdtError",
     "ClockDriftError",
     "SchemaError",
