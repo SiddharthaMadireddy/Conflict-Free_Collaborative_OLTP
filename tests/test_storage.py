@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import struct
+import uuid
 import zlib
 
 import pytest
@@ -149,6 +150,26 @@ class TestEngineCrud:
             engine.write_batch([RowMutation(op) for op in _ops()])
             assert engine.snapshot_hash() == engines[0].snapshot_hash()
             engine.close()
+
+    @pytest.mark.parametrize("engine_factory", ["memory", "sqlite"])
+    def test_auto_generated_uuid7_pk(self, engine_factory, tmp_path):
+        engine = (
+            MemoryEngine()
+            if engine_factory == "memory"
+            else SQLiteEngine(tmp_path / "engine.db")
+        )
+        schemas, fks = catalog_schema()
+        db = Database(node_id("a"), schemas, fks, engine=engine)
+        rid1 = db.insert("orgs", {"name": "Acme"})
+        rid2 = db.insert("orgs", {"name": "Globex"})
+
+        u1, u2 = uuid.UUID(rid1), uuid.UUID(rid2)
+        assert u1.version == 7 and u2.version == 7
+        assert u1.variant == uuid.RFC_4122
+        assert rid1 != rid2
+        assert db.query_one("orgs", rid1) == {"id": rid1, "name": "Acme"}
+
+        engine.close()
 
 
 # ---------------------------------------------------------------------------
