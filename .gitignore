@@ -1,17 +1,23 @@
-# Python cache and virtual environments
+# Python cache, packaging, and virtual environments
 __pycache__/
-*.pyc
+*.py[cod]
 *.pyo
 *.pyd
 .Python
+*.egg-info/
+.eggs/
+build/
+dist/
 env/
 venv/
 .venv/
 env.bak/
 venv.bak/
 
-# Test and benchmark artifacts
+# Test, lint, and benchmark artifacts
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
 .coverage
 htmlcov/
 outputs/logs/
@@ -29,6 +35,8 @@ l3_sample.json
 *.njsproj
 *.sln
 *.sw?
+*.swo
+*~
 .DS_Store
 Thumbs.db
 
