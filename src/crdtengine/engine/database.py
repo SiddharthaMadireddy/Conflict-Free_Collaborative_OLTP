@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import secrets
+import time
 import uuid
 from dataclasses import dataclass
 from typing import Callable, Mapping
@@ -24,6 +26,24 @@ from crdtengine.types.row import CRDTRow
 from crdtengine.types.schema import FkPolicy, TableSchema
 from crdtengine.types.value import CellValue
 from crdtengine.types.vector_clock import VectorClock
+
+
+def _uuid7() -> uuid.UUID:
+    """An RFC 9562 v7 (time-ordered) UUID, portable across Python 3.10+.
+
+    Python 3.14 ships ``uuid.uuid7`` natively; on older runtimes the same
+    128-bit layout is assembled from a 48-bit millisecond timestamp, the
+    version/variant markers, and CSPRNG entropy, so generated primary keys
+    stay time-sortable and collision-resistant everywhere.
+    """
+    try:
+        return uuid.uuid7()
+    except AttributeError:  # pragma: no cover - Python < 3.14 fallback
+        ts_ms = int(time.time() * 1000) & ((1 << 48) - 1)
+        rand_a = secrets.randbits(12)
+        rand_b = secrets.randbits(62)
+        value = (ts_ms << 80) | (0x7 << 76) | (rand_a << 64) | (0x2 << 62) | rand_b
+        return uuid.UUID(int=value)
 
 
 @dataclass(slots=True, frozen=True)
@@ -202,7 +222,7 @@ class Database:
                 row_id = row_id.to_py()
             row_id = str(row_id)
         else:
-            row_id = str(uuid.uuid7())
+            row_id = str(_uuid7())
             coerced[pk_col] = CellValue.string(row_id)
 
         op = Op.insert(table, row_id, coerced, self._gen_timestamp())
