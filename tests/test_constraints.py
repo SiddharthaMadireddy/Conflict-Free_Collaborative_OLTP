@@ -226,3 +226,23 @@ class TestDeterminism:
         db_b = mem_db(policy=FkPolicy.ORPHAN_QUARANTINE, seed_orgs=2)
         db_b.sync_with(db_a)
         assert db_a.snapshot_hash() == db_b.snapshot_hash()
+
+    def test_schema_rejects_duplicate_columns_and_reserved_quarantine_suffix(self):
+        from crdtengine.errors import SchemaError
+
+        with pytest.raises(SchemaError):
+            TableSchema(
+                "dup",
+                (
+                    ColumnSchema("id", "string", primary_key=True),
+                    ColumnSchema("id", "string"),
+                ),
+            )
+        db = mem_db(seed_orgs=0)
+        with pytest.raises(SchemaError):
+            db.declare_table(
+                TableSchema(
+                    "users__quarantine",
+                    (ColumnSchema("id", "string", primary_key=True),),
+                )
+            )

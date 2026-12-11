@@ -22,7 +22,7 @@ import zlib
 from enum import Enum
 from pathlib import Path
 
-from crdtengine.errors import StorageError, WalCorruptionError
+from crdtengine.errors import ProtocolError, StorageError, WalCorruptionError
 from crdtengine.types.op import Op
 
 WAL_MAGIC = b"CRDTWAL\x01"
@@ -60,12 +60,17 @@ class Wal:
         if self._path.parent and not self._path.parent.exists():
             self._path.parent.mkdir(parents=True, exist_ok=True)
 
-        fresh = not self._path.exists()
+        fresh = (not self._path.exists()) or self._path.stat().st_size == 0
         self._handle = open(self._path, "ab", buffering=_BUFFER_SIZE)
         if fresh:
             self._handle.write(WAL_MAGIC)
             self._handle.flush()
             os.fsync(self._handle.fileno())
+
+    def _require_open(self):
+        if self._handle is None:
+            raise StorageError("WAL is closed")
+        return self._handle
 
     # -- properties ------------------------------------------------------
 
@@ -87,13 +92,14 @@ class Wal:
         if not ops:
             return 0
         with self._lock:
+            handle = self._require_open()
             payloads = [op.to_wire() for op in ops]
             written = 0
             for payload in payloads:
-                self._handle.write(
+                handle.write(
                     struct.pack(">II", len(payload), zlib.crc32(payload))
                 )
-                self._handle.write(payload)
+                handle.write(payload)
                 written += FRAME_HEADER_LEN + len(payload)
             self._appends_since_flush += len(payloads)
             if self._strategy is FlushStrategy.SYNC:
@@ -105,8 +111,9 @@ class Wal:
     def flush(self) -> None:
         """Force buffered frames to durable storage (fsync)."""
         with self._lock:
-            self._handle.flush()
-            os.fsync(self._handle.fileno())
+            handle = self._require_open()
+            handle.flush()
+            os.fsync(handle.fileno())
             self._appends_since_flush = 0
 
     # -- recovery --------------------------------------------------------
@@ -114,7 +121,8 @@ class Wal:
     def read_all(self) -> list[Op]:
         """Replay every frame; raises on CRC corruption."""
         with self._lock:
-            self._handle.flush()
+            if self._handle is not None:
+                self._handle.flush()
         recovered: list[Op] = []
         with open(self._path, "rb") as fp:
             header = fp.read(MAGIC_LEN)
@@ -139,16 +147,20 @@ class Wal:
                         f"got {actual_crc:08x})",
                         record_index,
                     )
-                recovered.append(Op.from_wire(payload))
+                try:
+                    recovered.append(Op.from_wire(payload))
+                except (ProtocolError, ValueError, struct.error) as exc:
+                    raise WalCorruptionError(str(exc), record_index) from exc
                 record_index += 1
         return recovered
 
     def truncate(self) -> None:
         """Rebuild the log from scratch (used after compaction)."""
         with self._lock:
-            self._handle.seek(0)
-            self._handle.truncate(0)
-            self._handle.write(WAL_MAGIC)
+            handle = self._require_open()
+            handle.seek(0)
+            handle.truncate(0)
+            handle.write(WAL_MAGIC)
             self.flush()
 
     # -- lifecycle -------------------------------------------------------

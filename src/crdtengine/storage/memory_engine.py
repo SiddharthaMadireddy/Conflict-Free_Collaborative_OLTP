@@ -7,7 +7,7 @@ import threading
 
 from crdtengine.engine.merge import apply_op, deltas_since
 from crdtengine.errors import StorageError
-from crdtengine.storage.base import RowMutation, StorageEngine
+from crdtengine.storage.base import RowMutation, StorageEngine, row_digest_block
 from crdtengine.types.op import Op, OpType
 from crdtengine.types.row import CRDTRow
 from crdtengine.types.vector_clock import VectorClock
@@ -78,7 +78,7 @@ class MemoryEngine(StorageEngine):
     def snapshot_hash(self) -> str:
         with self._lock:
             blocks = [
-                _row_digest_block(table, row_id, row)
+                row_digest_block(table, row_id, row)
                 for (table, row_id), row in sorted(self._rows.items())
                 if row.is_alive()
             ]
@@ -96,10 +96,3 @@ class MemoryEngine(StorageEngine):
     def __repr__(self) -> str:
         with self._lock:
             return f"MemoryEngine(rows={len(self._rows)})"
-
-
-def _row_digest_block(table: str, row_id: str, row: CRDTRow) -> str:
-    columns = ",".join(
-        f"{col}={row.columns[col].value.canonical()}" for col in sorted(row.columns)
-    )
-    return f"{table}|{row_id}|{columns}\n"

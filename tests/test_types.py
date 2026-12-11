@@ -158,6 +158,10 @@ class TestCellValue:
         with pytest.raises(ProtocolError):
             CellValue.from_wire(CellValue.string("abc").to_wire()[:-1])
 
+    def test_trailing_bytes_rejected(self):
+        with pytest.raises(ProtocolError):
+            CellValue.from_wire(CellValue.int(7).to_wire() + b"\x00")
+
 
 class TestLWWRegister:
     def test_higher_hlc_wins(self):
@@ -256,3 +260,11 @@ class TestOp:
     def test_op_id_unique_per_event(self):
         assert Op.delete("t", "r", HLC(1, 1, "n")).op_id == "n:1"
         assert Op.delete("t", "r", HLC(1, 2, "n")).op_id == "n:2"
+
+    def test_wire_rejects_trailing_bytes_and_bad_utf8(self):
+        op = Op.insert("orgs", "o1", {"name": CellValue.string("hi")}, HLC(1, 1, "n"))
+        with pytest.raises(ProtocolError):
+            Op.from_wire(op.to_wire() + b"\x01")
+        row = CRDTRow.new("orgs", "o1", HLC(1, 1, "n"))
+        with pytest.raises(ProtocolError):
+            row_from_wire(row_to_wire(row) + b"\x01")

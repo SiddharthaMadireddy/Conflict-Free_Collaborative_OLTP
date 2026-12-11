@@ -159,7 +159,10 @@ class VectorClock:
             offset += 2
             if offset + nlen + 8 > len(raw):
                 raise ProtocolError("truncated node id / sequence")
-            node_id = raw[offset : offset + nlen].decode("utf-8")
+            try:
+                node_id = raw[offset : offset + nlen].decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ProtocolError(f"invalid utf-8 node id in vector clock: {exc}") from exc
             offset += nlen
             (seq,) = struct.unpack_from(">Q", raw, offset)
             offset += 8

@@ -64,6 +64,10 @@ def ingest_envelopes(
     count = 0
     for envelope in envelopes:
         raw = envelope.wire_payload()
+        if peer_public is not None and envelope.signature is None:
+            raise AuthError(
+                f"unsigned delta received for {envelope.op.table}/{envelope.op.row_id} when peer key is required"
+            )
         if envelope.signature is not None:
             if peer_public is None:
                 raise AuthError("signed delta received without a peer key")

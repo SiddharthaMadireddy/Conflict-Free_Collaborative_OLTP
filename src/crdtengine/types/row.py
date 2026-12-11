@@ -173,6 +173,7 @@ class CRDTRow:
             and self.table == other.table
             and self.existence == other.existence
             and self.columns == other.columns
+            and self.synthetic == other.synthetic
         )
 
 
@@ -191,7 +192,10 @@ def write_hlc(out: io.BytesIO, ts: HLC) -> None:
 def read_hlc(stream: io.BytesIO) -> HLC:
     node_id = _read_row_str(stream)
     ts_raw = _read_row_exact(stream, 12)
-    return HLC.from_bytes(ts_raw, node_id)
+    try:
+        return HLC.from_bytes(ts_raw, node_id)
+    except ValueError as exc:
+        raise ProtocolError(f"invalid HLC in row payload: {exc}") from exc
 
 
 def row_to_wire(row: CRDTRow) -> bytes:
@@ -227,6 +231,8 @@ def row_from_wire(raw: bytes) -> CRDTRow:
         value = read_value(stream)
         ts = read_hlc(stream)
         columns[col] = LWWRegister(value, ts)
+    if stream.tell() != len(raw):
+        raise ProtocolError("trailing bytes in row payload")
     return CRDTRow(row_id, table, existence, columns, bool(synthetic_flag))
 
 
@@ -247,4 +253,8 @@ def _read_row_exact(stream: io.BytesIO, length: int) -> bytes:
 
 def _read_row_str(stream: io.BytesIO) -> str:
     (length,) = struct.unpack(">H", _read_row_exact(stream, 2))
-    return _read_row_exact(stream, length).decode("utf-8")
+    raw = _read_row_exact(stream, length)
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ProtocolError(f"invalid utf-8 string in row payload: {exc}") from exc

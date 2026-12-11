@@ -22,8 +22,8 @@ from typing import Mapping
 
 from crdtengine.engine.merge import apply_op, deltas_since
 from crdtengine.errors import StorageError, WalCorruptionError
-from crdtengine.storage.base import RowMutation, StorageEngine
-from crdtengine.types.op import Op, OpType
+from crdtengine.storage.base import RowMutation, StorageEngine, row_digest_block
+from crdtengine.types.op import Op
 from crdtengine.types.row import CRDTRow, row_from_wire, row_to_wire
 from crdtengine.types.vector_clock import VectorClock
 
@@ -79,63 +79,68 @@ class SQLiteEngine(StorageEngine):
                 ) from exc
         return rows
 
-    def _upsert_rows(self, keys: list[tuple[str, str]]) -> None:
-        if not keys:
+    def _require_conn(self) -> sqlite3.Connection:
+        if self._conn is None:
+            raise StorageError("SQLiteEngine is closed")
+        return self._conn
+
+    def _upsert_rows(self, rows: Mapping[tuple[str, str], CRDTRow]) -> None:
+        if not rows:
             return
-        self._conn.execute("BEGIN IMMEDIATE")
+        conn = self._require_conn()
+        conn.execute("BEGIN IMMEDIATE")
         try:
-            for table, row_id in keys:
-                row = self._rows[(table, row_id)]
-                self._conn.execute(
+            for (table, row_id), row in rows.items():
+                conn.execute(
                     "INSERT INTO crdt_rows (table_name, row_id, payload) "
                     "VALUES (?, ?, ?) "
                     "ON CONFLICT (table_name, row_id) DO UPDATE SET payload=excluded.payload",
                     (table, row_id, sqlite3.Binary(row_to_wire(row))),
                 )
-            self._conn.execute("COMMIT")
+            conn.execute("COMMIT")
         except BaseException:
-            self._conn.execute("ROLLBACK")
+            conn.execute("ROLLBACK")
             raise
 
     def _delete_rows(self, keys: list[tuple[str, str]]) -> None:
         if not keys:
             return
-        self._conn.execute("BEGIN IMMEDIATE")
+        conn = self._require_conn()
+        conn.execute("BEGIN IMMEDIATE")
         try:
             for table, row_id in keys:
-                self._conn.execute(
+                conn.execute(
                     "DELETE FROM crdt_rows WHERE table_name=? AND row_id=?",
                     (table, row_id),
                 )
-            self._conn.execute("COMMIT")
+            conn.execute("COMMIT")
         except BaseException:
-            self._conn.execute("ROLLBACK")
+            conn.execute("ROLLBACK")
             raise
 
     # -- mutation --------------------------------------------------------
 
     def write_batch(self, mutations: list[RowMutation]) -> None:
         with self._lock:
-            touched: list[tuple[str, str]] = []
+            self._require_conn()
+            staged: dict[tuple[str, str], CRDTRow] = {}
             for mutation in mutations:
                 op = mutation.op
-                if op.op_type is OpType.DELETE:
-                    key = (op.table, op.row_id)
-                    apply_op(self._rows, op)
-                    if key not in touched:
-                        touched.append(key)
-                else:
-                    key = (op.table, op.row_id)
-                    apply_op(self._rows, op)
-                    if key not in touched:
-                        touched.append(key)
-            self._upsert_rows(touched)
+                key = (op.table, op.row_id)
+                if key not in staged:
+                    existing = self._rows.get(key)
+                    if existing is not None:
+                        staged[key] = existing.clone()
+                apply_op(staged, op)
+            self._upsert_rows(staged)
+            self._rows.update(staged)
 
     def replace_rows(self, rows: Mapping[tuple[str, str], CRDTRow]) -> None:
         with self._lock:
-            for key, row in rows.items():
-                self._rows[key] = row.clone()
-            self._upsert_rows(list(rows))
+            self._require_conn()
+            staged = {key: row.clone() for key, row in rows.items()}
+            self._upsert_rows(staged)
+            self._rows.update(staged)
 
     # -- point reads -----------------------------------------------------
 
@@ -155,14 +160,15 @@ class SQLiteEngine(StorageEngine):
 
     def prune_tombstones(self, horizon: VectorClock) -> int:
         with self._lock:
+            self._require_conn()
             doomed = [
                 key
                 for key, row in self._rows.items()
                 if not row.is_alive() and horizon.covers(row.row_clock())
             ]
+            self._delete_rows(doomed)
             for key in doomed:
                 del self._rows[key]
-            self._delete_rows(doomed)
             return len(doomed)
 
     # -- introspection ---------------------------------------------------
@@ -179,7 +185,7 @@ class SQLiteEngine(StorageEngine):
     def snapshot_hash(self) -> str:
         with self._lock:
             blocks = [
-                _row_digest_block(table, row_id, row)
+                row_digest_block(table, row_id, row)
                 for (table, row_id), row in sorted(self._rows.items())
                 if row.is_alive()
             ]
@@ -190,20 +196,18 @@ class SQLiteEngine(StorageEngine):
 
     def close(self) -> None:
         with self._lock:
-            self._conn.execute("PRAGMA wal_checkpoint(FULL)")
-            self._conn.close()
+            if self._conn is None:
+                return
+            try:
+                self._conn.execute("PRAGMA wal_checkpoint(FULL)")
+            finally:
+                self._conn.close()
+                self._conn = None
 
     def sync(self) -> None:
         with self._lock:
-            self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+            self._require_conn().execute("PRAGMA wal_checkpoint(PASSIVE)")
 
     def __repr__(self) -> str:
         with self._lock:
             return f"SQLiteEngine(path={self._path}, rows={len(self._rows)})"
-
-
-def _row_digest_block(table: str, row_id: str, row: CRDTRow) -> str:
-    columns = ",".join(
-        f"{col}={row.columns[col].value.canonical()}" for col in sorted(row.columns)
-    )
-    return f"{table}|{row_id}|{columns}\n"

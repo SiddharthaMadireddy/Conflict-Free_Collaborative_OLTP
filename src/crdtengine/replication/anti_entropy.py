@@ -92,6 +92,9 @@ def repair_rows(src: Database, dst: Database, keys: list[bytes]) -> int:
 
     subset: RowMap = {(row.table, row.row_id): row for row in rows_to_fix}
     ops = deltas_since(subset, VectorClock())
+    identity = src._identity  # type: ignore[attr-defined]
+    peer_public = identity.public_bytes() if identity is not None else None
     for op in ops:
-        dst.ingest_op(op)
+        signature = identity.sign(op.to_wire()) if identity is not None else None
+        dst.ingest_op(op, peer_public=peer_public, signature=signature)
     return len(ops)

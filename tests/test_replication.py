@@ -223,6 +223,33 @@ class TestSignedEnvelopes:
         envelopes = build_deltas(a, None)
         assert all(e.signature is None for e in envelopes)
 
+    def test_verify_rejects_unsigned_when_peer_key_required(self):
+        identity, envelopes = self._signed_stream()
+        stripped = [DeltaEnvelope.unsigned(envelopes[0].op)]
+        receiver = _db()
+        with pytest.raises(AuthError):
+            ingest(receiver, stripped, peer_public=identity.public_bytes())
+
+    def test_ingest_op_rejects_unsigned_when_peer_key_supplied(self):
+        identity, envelopes = self._signed_stream()
+        receiver = _db()
+        with pytest.raises(AuthError):
+            receiver.ingest_op(envelopes[0].op, peer_public=identity.public_bytes(), signature=None)
+
+    def test_idle_node_accepts_remote_op_within_wall_drift(self):
+        clock = [1_000_000]
+        schemas, fks = catalog_schema()
+        db = Database(node_id("idle"), schemas, fks, now_provider=lambda: clock[0])
+        # Simulate local node sitting idle for 120s while wall clock advances.
+        clock[0] += 120_000
+        from crdtengine.types.hlc import HLC
+        from crdtengine.types.op import Op
+        from crdtengine.types.value import CellValue
+
+        op = Op.insert("orgs", "o1", {"id": CellValue.string("o1"), "name": CellValue.string("Acme")}, HLC(clock[0], 1, "peer"))
+        db.ingest_op(op)
+        assert db.query_one("orgs", "o1") == {"id": "o1", "name": "Acme"}
+
 
 # ---------------------------------------------------------------------------
 # Anti-entropy repair

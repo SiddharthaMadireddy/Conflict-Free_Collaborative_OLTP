@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import secrets
+import threading
 import time
 import uuid
 from dataclasses import dataclass
 from typing import Callable, Mapping
 
-from crdtengine.engine.constraints import ResolvedView, resolve_view
+from crdtengine.engine.constraints import QUARANTINE_SUFFIX, ResolvedView, resolve_view
 from crdtengine.engine.gc import StabilityTracker
 from crdtengine.errors import (
     AuthError,
@@ -83,6 +84,7 @@ class Database:
         "_version",
         "_view_cache",
         "_now",
+        "_lock",
     )
 
     def __init__(
@@ -111,6 +113,7 @@ class Database:
         self._version = 0
         self._view_cache: ResolvedView | None = None
         self._now = now_provider or wall_now_ms
+        self._lock = threading.RLock()
 
         self._hlc = HLC.at(self._now(), node_id)
         self._local_clock = VectorClock()
@@ -123,18 +126,24 @@ class Database:
     # ------------------------------------------------------------------
 
     def declare_table(self, schema: TableSchema) -> None:
-        if schema.name in self._schemas:
-            if self._schemas[schema.name] == schema:
-                return
-            raise SchemaError(f"table {schema.name!r} already declared")
-        self._schemas[schema.name] = schema
+        if schema.name.endswith(QUARANTINE_SUFFIX):
+            raise SchemaError(
+                f"table name {schema.name!r} uses reserved suffix {QUARANTINE_SUFFIX!r}"
+            )
+        with self._lock:
+            if schema.name in self._schemas:
+                if self._schemas[schema.name] == schema:
+                    return
+                raise SchemaError(f"table {schema.name!r} already declared")
+            self._schemas[schema.name] = schema
 
     def declare_fk(self, fk) -> None:
-        if fk.child_table not in self._schemas:
-            raise SchemaError(f"FK child table {fk.child_table!r} not declared")
-        if fk.parent_table not in self._schemas:
-            raise SchemaError(f"FK parent table {fk.parent_table!r} not declared")
-        self._fk_defs.append(fk)
+        with self._lock:
+            if fk.child_table not in self._schemas:
+                raise SchemaError(f"FK child table {fk.child_table!r} not declared")
+            if fk.parent_table not in self._schemas:
+                raise SchemaError(f"FK parent table {fk.parent_table!r} not declared")
+            self._fk_defs.append(fk)
 
     @property
     def schemas(self) -> dict[str, TableSchema]:
@@ -157,38 +166,40 @@ class Database:
         return self._hlc
 
     def _apply_local(self, op: Op) -> None:
-        if self._wal is not None:
-            self._wal.append_batch([op])
-        self._apply_core(op)
+        with self._lock:
+            if self._wal is not None:
+                self._wal.append_batch([op])
+            self._apply_core(op)
 
     def _apply_core(self, op: Op) -> None:
-        self._hlc = self._hlc.update_with(op.timestamp)
-        self._local_clock.update(op.timestamp.node_id, op.timestamp.counter)
-        self._engine.write_batch([RowMutation(op)])
-        self._bump()
+        with self._lock:
+            self._hlc = self._hlc.update_with(op.timestamp)
+            self._local_clock.update(op.timestamp.node_id, op.timestamp.counter)
+            self._engine.write_batch([RowMutation(op)])
+            self._bump()
 
     def _apply_remote(self, op: Op, peer_public: bytes | None = None, signature: bytes | None = None) -> None:
-        # 1. physical drift gate: reject timestamps too far in the future
-        status = self._hlc.drift_against(op.timestamp, self._max_drift_ms)
-        if status is DriftStatus.REMOTE_AHEAD:
-            raise ClockDriftError(
-                op.timestamp.wall_time_ms - self._now(),
-                max_drift_ms=self._max_drift_ms,
-            )
+        with self._lock:
+            # 1. physical drift gate: reject timestamps too far in the future
+            local_wall_ms = max(self._hlc.wall_time_ms, self._now())
+            if op.timestamp.wall_time_ms > local_wall_ms + self._max_drift_ms:
+                raise ClockDriftError(
+                    op.timestamp.wall_time_ms - local_wall_ms,
+                    max_drift_ms=self._max_drift_ms,
+                )
 
-        # 2. cryptographic integrity gate: verify when the sender signed
-        if signature is not None:
-            if peer_public is None:
-                raise AuthError("signature present but no peer key supplied")
-            if self._identity is not None:
-                # only meaningful when identity configured on the receiver
-                pass
-            from crdtengine.replication.auth import verify_signature
+            # 2. cryptographic integrity gate: verify when sender/key requires auth
+            if peer_public is not None and signature is None:
+                raise AuthError("peer key supplied without signature")
+            if signature is not None:
+                if peer_public is None:
+                    raise AuthError("signature present but no peer key supplied")
+                from crdtengine.replication.auth import verify_signature
 
-            if not verify_signature(peer_public, op.to_wire(), signature):
-                raise AuthError("remote delta failed signature verification")
+                if not verify_signature(peer_public, op.to_wire(), signature):
+                    raise AuthError("remote delta failed signature verification")
 
-        self._apply_core(op)
+            self._apply_core(op)
 
     def _bump(self) -> None:
         self._version += 1
@@ -211,34 +222,35 @@ class Database:
         """Insert a row, returning its row id (a UUIDv7 when not supplied).
 
         Primary keys are time-sortable UUIDv7 unless the caller supplies an
-        explicit PK value, which is honored verbatim.
+        explicit non-null PK value, which is honored verbatim.
         """
-        schema = self._schema(table)
-        pk_col = schema.pk_column
-        coerced = {col: CellValue.coerce(value) for col, value in data.items()}
-        row_id = coerced.get(pk_col)
-        if row_id is not None:
-            if isinstance(row_id, CellValue):
-                row_id = row_id.to_py()
-            row_id = str(row_id)
-        else:
-            row_id = str(_uuid7())
-            coerced[pk_col] = CellValue.string(row_id)
+        with self._lock:
+            schema = self._schema(table)
+            pk_col = schema.pk_column
+            coerced = {col: CellValue.coerce(value) for col, value in data.items()}
+            row_id_val = coerced.get(pk_col)
+            if row_id_val is not None and not row_id_val.is_null():
+                row_id = str(row_id_val.to_py())
+            else:
+                row_id = str(_uuid7())
+                coerced[pk_col] = CellValue.string(row_id)
 
-        op = Op.insert(table, row_id, coerced, self._gen_timestamp())
-        self._apply_local(op)
-        return row_id
+            op = Op.insert(table, row_id, coerced, self._gen_timestamp())
+            self._apply_local(op)
+            return row_id
 
     def update(self, table: str, row_id: str, data: Mapping[str, object]) -> None:
-        self._schema(table)
-        coerced = {col: CellValue.coerce(value) for col, value in data.items()}
-        op = Op.update(table, row_id, coerced, self._gen_timestamp())
-        self._apply_local(op)
+        with self._lock:
+            self._schema(table)
+            coerced = {col: CellValue.coerce(value) for col, value in data.items()}
+            op = Op.update(table, row_id, coerced, self._gen_timestamp())
+            self._apply_local(op)
 
     def delete(self, table: str, row_id: str) -> None:
-        self._schema(table)
-        op = Op.delete(table, row_id, self._gen_timestamp())
-        self._apply_local(op)
+        with self._lock:
+            self._schema(table)
+            op = Op.delete(table, row_id, self._gen_timestamp())
+            self._apply_local(op)
 
     def _schema(self, table: str) -> TableSchema:
         try:
@@ -259,14 +271,15 @@ class Database:
         parents and cascade purges on every replica) -- without ever emitting
         fabricated user operations.
         """
-        if self._view_cache is not None:
+        with self._lock:
+            if self._view_cache is not None:
+                return self._view_cache
+            raw = self._engine.all_rows()
+            view, repairs = resolve_view(raw, self._schemas, self._fk_defs, self._policy)
+            if repairs:
+                self._engine.replace_rows(repairs)
+            self._view_cache = view
             return self._view_cache
-        raw = self._engine.all_rows()
-        view, repairs = resolve_view(raw, self._schemas, self._fk_defs, self._policy)
-        if repairs:
-            self._engine.replace_rows(repairs)
-        self._view_cache = view
-        return self._view_cache
 
     def query(self, table: str, where: Mapping[str, object] | None = None) -> list[dict]:
         """Live rows of *table* (optionally filtered by ``where``)."""
@@ -311,7 +324,8 @@ class Database:
 
     @property
     def local_clock(self) -> VectorClock:
-        return self._local_clock.copy()
+        with self._lock:
+            return self._local_clock.copy()
 
     @property
     def engine(self) -> StorageEngine:
@@ -344,25 +358,29 @@ class Database:
 
     def gc(self, horizon: VectorClock | None = None) -> int:
         """Prune tombstones stable relative to the tracked peer clocks."""
-        if horizon is None:
-            horizon = self._tracker.stability_horizon()
-        pruned = self._engine.prune_tombstones(horizon)
-        if pruned:
-            self._bump()
-        return pruned
+        with self._lock:
+            if horizon is None:
+                horizon = self._tracker.stability_horizon()
+            pruned = self._engine.prune_tombstones(horizon)
+            if pruned:
+                self._bump()
+            return pruned
 
     # ------------------------------------------------------------------
     # lifecycle
     # ------------------------------------------------------------------
 
     def flush_wal(self) -> None:
-        if self._wal is not None:
-            self._wal.flush()
+        with self._lock:
+            if self._wal is not None:
+                self._wal.flush()
 
     def close(self) -> None:
-        if self._wal is not None:
-            self._wal.close()
-        self._engine.close()
+        with self._lock:
+            if self._wal is not None:
+                self._wal.close()
+                self._wal = None
+            self._engine.close()
 
 
 def _matches(row: dict, where: Mapping[str, object]) -> bool:

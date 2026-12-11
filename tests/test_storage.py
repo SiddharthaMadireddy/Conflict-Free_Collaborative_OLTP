@@ -9,7 +9,7 @@ import zlib
 import pytest
 
 from crdtengine.engine.database import Database
-from crdtengine.errors import WalCorruptionError
+from crdtengine.errors import StorageError, WalCorruptionError
 from crdtengine.storage.base import RowMutation
 from crdtengine.storage.memory_engine import MemoryEngine
 from crdtengine.storage.sqlite_engine import SQLiteEngine
@@ -88,6 +88,21 @@ class TestWal:
             wal.append_batch(_ops())
             wal.truncate()
             assert wal.read_all() == []
+
+    def test_empty_wal_file_initializes_magic(self, tmp_path):
+        path = tmp_path / "empty.wal"
+        path.write_bytes(b"")
+        with Wal(path) as wal:
+            assert wal.read_all() == []
+            wal.append_batch([_ops()[0]])
+            assert wal.read_all() == [_ops()[0]]
+
+    def test_closed_wal_raises_storage_error(self, tmp_path):
+        path = tmp_path / "closed.wal"
+        wal = Wal(path)
+        wal.close()
+        with pytest.raises(StorageError):
+            wal.append_batch([_ops()[0]])
 
 
 # ---------------------------------------------------------------------------
@@ -170,6 +185,23 @@ class TestEngineCrud:
         assert db.query_one("orgs", rid1) == {"id": rid1, "name": "Acme"}
 
         engine.close()
+        engine.close()  # idempotent
+
+    @pytest.mark.parametrize("engine_factory", ["memory", "sqlite"])
+    def test_null_pk_generates_uuid7(self, engine_factory, tmp_path):
+        engine = (
+            MemoryEngine()
+            if engine_factory == "memory"
+            else SQLiteEngine(tmp_path / "engine_null_pk.db")
+        )
+        schemas, fks = catalog_schema()
+        db = Database(node_id("a"), schemas, fks, engine=engine)
+        rid = db.insert("orgs", {"id": None, "name": "NullPK"})
+        parsed = uuid.UUID(rid)
+        assert parsed.version == 7
+        assert db.query_one("orgs", rid) == {"id": rid, "name": "NullPK"}
+        db.close()
+        db.close()  # idempotent
 
 
 # ---------------------------------------------------------------------------

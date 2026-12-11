@@ -25,12 +25,12 @@ class TableSchema:
     composite_unique: tuple[tuple[str, ...], ...] = ()
 
     def __post_init__(self) -> None:
+        col_names = [c.name for c in self.columns]
+        if len(set(col_names)) != len(col_names):
+            raise SchemaError(f"table {self.name!r} has duplicate column names")
         pk = [c for c in self.columns if c.primary_key]
         if len(pk) != 1:
             raise SchemaError(f"table {self.name!r} must declare exactly one PK")
-        seen_pk = {c.name for c in pk}
-        if len(seen_pk) != 1:
-            raise SchemaError(f"table {self.name!r} has duplicate PK columns")
         for group in self.composite_unique:
             for col in group:
                 if not any(c.name == col for c in self.columns):

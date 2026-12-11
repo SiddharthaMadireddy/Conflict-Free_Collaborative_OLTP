@@ -114,7 +114,10 @@ class CellValue:
     @classmethod
     def from_wire(cls, raw: bytes) -> "CellValue":
         buf = io.BytesIO(raw)
-        return read_value(buf)
+        value = read_value(buf)
+        if buf.tell() != len(raw):
+            raise ProtocolError("trailing bytes in value payload")
+        return value
 
     def __repr__(self) -> str:
         return f"CellValue({self.kind.value}, {self.value!r})"
@@ -181,7 +184,10 @@ def read_value(stream: io.BytesIO) -> CellValue:
     if kind is CellKind.STRING:
         (length,) = struct.unpack(">I", _read_exact(stream, 4))
         raw = _read_exact(stream, length)
-        return CellValue.string(raw.decode("utf-8"))
+        try:
+            return CellValue.string(raw.decode("utf-8"))
+        except UnicodeDecodeError as exc:
+            raise ProtocolError(f"invalid utf-8 string in value payload: {exc}") from exc
     if kind is CellKind.INT:
         (value,) = struct.unpack(">q", _read_exact(stream, 8))
         return CellValue.int(value)

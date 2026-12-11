@@ -121,7 +121,10 @@ class Op:
         op_type = OpType.from_tag(tag)
         node_id = _read_str(stream)
         ts_raw = _read_exact(stream, 12)
-        timestamp = HLC.from_bytes(ts_raw, node_id)
+        try:
+            timestamp = HLC.from_bytes(ts_raw, node_id)
+        except ValueError as exc:
+            raise ProtocolError(f"invalid HLC in op payload: {exc}") from exc
         table = _read_str(stream)
         row_id = _read_str(stream)
         (count,) = struct.unpack(">H", _read_exact(stream, 2))
@@ -129,6 +132,8 @@ class Op:
         for _ in range(count):
             col = _read_str(stream)
             data[col] = read_value(stream)
+        if stream.tell() != len(raw):
+            raise ProtocolError("trailing bytes in op payload")
         return cls(op_type, table, row_id, data, timestamp)
 
     def __repr__(self) -> str:
@@ -172,4 +177,7 @@ def _read_exact(stream: io.BytesIO, length: int) -> bytes:
 def _read_str(stream: io.BytesIO) -> str:
     (length,) = struct.unpack(">H", _read_exact(stream, 2))
     raw = _read_exact(stream, length)
-    return raw.decode("utf-8")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ProtocolError(f"invalid utf-8 string in op payload: {exc}") from exc

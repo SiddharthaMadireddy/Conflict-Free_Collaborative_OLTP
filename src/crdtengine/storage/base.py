@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import abc
 from dataclasses import dataclass
+from typing import Mapping
 
 from crdtengine.errors import StorageError
 from crdtengine.types.op import Op
@@ -86,3 +87,11 @@ class StorageEngine(abc.ABC):
     @abc.abstractmethod
     def sync(self) -> None:
         """Flush any buffered writes to durable storage."""
+
+
+def row_digest_block(table: str, row_id: str, row: CRDTRow) -> str:
+    """Canonical text line used by storage engines for snapshot digests."""
+    columns = ",".join(
+        f"{col}={row.columns[col].value.canonical()}" for col in sorted(row.columns)
+    )
+    return f"{table}|{row_id}|{columns}\n"
