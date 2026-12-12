@@ -1,200 +1,280 @@
-# 🏴‍☠️ CRDT Relational Engine
+# Conflict-Free Collaborative OLTP
 
-<div align="center">
-  <h3><b>A masterless, local-first, peer-to-peer relational database powered by Conflict-Free Replicated Data Types (CRDTs).</b></h3>
-  <p><i>Engineered with passion and precision by <b>Pixel Pirates</b> for the Anvil P-01 L3 Evaluation.</i></p>
-</div>
+**A conflict-free replicated relational (OLTP) database engine for Python.**
 
-Traditional relational databases rely on central coordination (e.g., consensus protocols, single-leader replication) to maintain ACID guarantees. This engine demonstrates a fully decentralized, masterless architecture capable of offline-first operation, seamless multi-peer synchronization, and guaranteed 100% bit-identical state convergence across arbitrary network partitions.
+Local-first by design. Every replica is a real relational database — typed
+tables, primary/unique keys, foreign keys, WAL durability — with CRDT semantics
+layered underneath, so replicas that sync across flaky or partitioned networks
+still converge on the same final state without a coordinator, a server round
+trip, or last-writer-wins data loss.
 
----
-
-## 🏛️ Key Architectural Pillars
-
-### 1. True Cell-Level Concurrency (LWW-Registers)
-
-Naive CRDT databases often implement Last-Writer-Wins (LWW) at the entire row level, causing concurrent updates to different columns (e.g., Peer A updating `name`, Peer B updating `email`) to overwrite and lose data.
-
-- **Rows** are modeled as Observed-Remove Sets (OR-Sets) tracking Lamport clocks for `OP_INSERT` and `OP_DELETE`.
-- **Cells** are modeled as independent LWW-Registers. Concurrency is resolved per-column using Lamport timestamps (`seq`), with deterministic tie-breaking via `actor_id`. This ensures non-overlapping concurrent column updates are flawlessly preserved.
-
-### 2. Deterministic Uniqueness Protocol
-
-Pure CRDTs cannot enforce global uniqueness without coordination. We implemented an explicit post-merge deterministic resolution protocol to enforce `UNIQUE` constraints (e.g., on `users.email`):
-
-- During `MaterializedView` building, duplicate values across active rows are identified.
-- A deterministic tie-breaker (using `row_id` ordering) selects a "winner".
-- The conflicting column value of the "loser" is deterministically mutated (e.g., appended with `#conflict#<row_id>`). This makes the loser recoverable by the application layer without losing the entire row's data.
-
-### 3. Flexible Foreign-Key (FK) Policies
-
-The engine supports explicitly declared foreign key policies under network partitions:
-
-- `cascade`: Children of a deleted parent are recursively deleted.
-- `tombstone`: Children survive; their foreign key column continues to reference the logically deleted parent (referentially live in CRDT metadata).
-- `orphan`: Children survive; their foreign key column is explicitly set to `NULL` or a documented sentinel.
-
-### 4. Bounded Metadata Growth 
-
-Vector clocks and operation logs that grow indefinitely per write are a known failure mode of naive CRDTs.
-
-- The engine implements continuous Garbage Collection via OpLog compaction (`compact()`).
-- Compaction identifies the minimal set of "winning" operations that contribute to the current state (latest delete, insert, and update per cell) and discards all superseded historical operations.
-- Storage overhead per row is strictly bounded by the number of distinct peers that have written to its cells.
+[![CI](https://github.com/MoulendraBalaji/Conflict-Free_Collaborative_OLTP/actions/workflows/ci.yml/badge.svg)](https://github.com/MoulendraBalaji/Conflict-Free_Collaborative_OLTP/actions/workflows/ci.yml)
+[![Python](https://img.shields.io/badge/python-%E2%89%A53.10-3776AB)](#requirements)
+[![Version](https://img.shields.io/badge/version-1.0.0-2b7fff)](pyproject.toml)
+[![License](https://img.shields.io/badge/license-MIT-brightgreen)](LICENSE)
 
 ---
 
-## 🚀 Quickstart & Real-World Demo
+## Why this exists
 
-### Installation
+Offline-first products — collaborative editors, point-of-sale, field
+inspections, edge/IoT — all hit the same wall: you want the *relational* model,
+but you also need writes to succeed while a device is disconnected, and those
+writes must *eventually agree* everywhere.
 
-Ensure you have Python 3.9+ installed. Clone the repository and install the dependencies:
+`crdt-relational-engine` removes that wall. It gives you:
+
+- a real RDBMS surface (`query`, `insert`, `update`, `delete`), and
+- CRDT convergence, so concurrent edits merge instead of clobbering.
+
+No central coordinator. No conflict-resolution server. No async infrastructure.
+
+## Highlights
+
+:star: **Strong Eventual Consistency (SEC)** — every cell is an independent
+`LWWRegister` guarded by an add/remove-wins row marker. Two replicas editing
+disjoint columns both survive the merge.
+
+:star: **Deterministic constraint convergence** — primary-key, unique,
+composite-unique, and foreign-key conflicts resolve *identically* on every
+replica from the same raw state.
+
+:star: **Causal, drift-gated timestamps** — hybrid logical clocks (HLC) reject
+hostile or badly-skewed wall clocks before a wrong timestamp poisons a merge.
+
+:star: **Crash durability** — writes hit a CRC32-framed WAL *before* state
+mutates; startup replay restores exactly where a crash left off.
+
+:star: **Bounded storage** — tombstone GC uses vector-clock stability horizons,
+so deleted data actually goes away instead of accumulating forever.
+
+:star: **Secure replication** — every delta is Ed25519-signed by its origin and
+verified on ingestion; a Merkle-tree anti-entropy sweep repairs the divergence
+that pure delta exchange cannot.
+
+:star: **Validated by chaos** — the deterministic test suite (DST) throws
+partitions, clock skew, duplicated and reordered deltas, and crash-restart at
+five replicas. At quiescence they must agree byte-for-byte.
+
+> **Consistency model.** Replicas are *strongly eventually consistent*: reads see
+> a database that converges as soon as replication catches up. `sync_with`
+> guarantees both directions in a single bounded exchange.
+
+## Contents
+
+- [Getting started](#getting-started)
+- [Quickstart](#quickstart)
+- [Architecture](#architecture)
+- [Core concepts](#core-concepts)
+- [Replication & consistency](#replication--consistency)
+- [Configuring foreign keys](#configuring-foreign-keys)
+- [Internals](#internals)
+  - [Wire protocol](#wire-protocol)
+  - [Write-ahead log](#write-ahead-log)
+- [Deterministic chaos testing](#deterministic-chaos-testing)
+- [Project layout](#project-layout)
+- [Contributing](#contributing)
+- [License](#license)
+
+## Getting started
+
+<a name="requirements"></a>
+
+**Requirements:** Python 3.10 or newer. The only runtime dependency is
+`cryptography>=41` (Ed25519 signing).
 
 ```bash
+# editable install (recommended for development)
+pip install -e .
+
+# or install dependencies directly
 pip install -r requirements.txt
+
+# run the full suite (unit, integration, and chaos)
+python -m pytest -q
 ```
 
-### Running the Real-World Collaborative Demo
+That's it. `crdt-engine` is a library — there is no server, daemon, or external
+service to configure.
 
-Experience the engine in action using a real-world Project Management schema (`projects` and `tasks`) across three simulated distributed peers (`Lead_A`, `PM_B`, and `Dev_C`):
+## Quickstart
 
-```bash
-python demo_real_world.py
+```python
+from crdtengine import (
+    ColumnSchema, TableSchema, FKSchema,
+    build_schemas, Database, MemoryEngine,
+)
+
+schemas, fks = build_schemas(
+    [
+        TableSchema("orgs", (
+            ColumnSchema("id", "string", primary_key=True),
+            ColumnSchema("name", "string"),
+        )),
+        TableSchema("users", (
+            ColumnSchema("id", "string", primary_key=True),
+            ColumnSchema("email", "string", unique=True),
+            ColumnSchema("org_id", "string"),
+        )),
+        TableSchema("tasks", (
+            ColumnSchema("id", "string", primary_key=True),
+            ColumnSchema("title", "string"),
+            ColumnSchema("assignee_id", "string"),
+        )),
+    ],
+    [
+        FKSchema("users", "org_id", "orgs", "id"),
+        FKSchema("tasks", "assignee_id", "users", "id"),
+    ],
+)
+
+alice = Database("alice", schemas, fks, engine=MemoryEngine())
+bob   = Database("bob",   schemas, fks, engine=MemoryEngine())
+
+alice.insert("orgs", {"id": "o1", "name": "Acme"})
+alice.insert("users", {"id": "u1", "email": "ada@acme.io", "org_id": "o1"})
+bob.insert("users",   {"id": "u2", "email": "brad@acme.io", "org_id": "o1"})
+
+alice.sync_with(bob)
+assert alice.snapshot_hash() == bob.snapshot_hash()
 ```
 
-This interactive demo simulates concurrent offline project creation, task status updates, project cancellations, and a full peer-to-peer global synchronization loop resulting in 100% converged state.
+Durable storage is a one-line swap — pass `SQLiteEngine()` or a `wal_path` and
+every write becomes WAL-framed before the in-memory state changes.
 
----
+## Architecture
 
-## 🧪 Automated Test Suite
+Replication copies **state, not an op log.** A `Database` facade exposes the
+relational API and hands work to a pluggable `StorageEngine`; delta streams
+carry full row state and each cell's own HLC, which is what keeps merges
+commutative, idempotent, and immune to duplicate or reordered delivery.
 
-The repository is fully equipped with comprehensive automated unit and integration test suites validating CRDT merge semantics, garbage collection, unique index resolution, and foreign key conflict handling.
-
-### Running All Automated Tests (Unit & Integration)
-
-Execute the complete test suite using Python's built-in `unittest` framework (or `pytest`):
-
-```bash
-python -m unittest discover tests
+```
+                 ┌─────────────────────────────────────────────┐
+                 │                    client                   │
+                 │        query · insert · update · delete     │
+                 └──────────────────────┬──────────────────────┘
+                                        │
+                 ┌──────────────────────▼──────────────────────┐
+                 │                  Database                   │
+                 │  constraints · HLC · GC · recovery · sync   │
+                 └───────┬──────────────────────────┬──────────┘
+                         │                          │
+              ┌──────────▼──────────┐    ┌──────────▼──────────┐
+              │    StorageEngine    │    │     Replication     │
+              │ in-memory · SQLite  │    │  Ed25519 · Merkle   │
+              │  WAL (CRC32-framed) │    │  delta · reconcile  │
+              └─────────────────────┘    └─────────────────────┘
 ```
 
-### Running the Developer Self-Check
+## Core concepts
 
-For rapid verification during active development, run the local self-check utility against our adapter:
+| Concept | What it is | Why it matters |
+|---|---|---|
+| **HLC** | Hybrid logical clock — `(wall_time_ms, counter)` with a node id tie-break | Orders events causally across replicas; `(wall, counter)` wins merges, smaller node id breaks draws |
+| **LWWRegister** | Last-writer-wins value per cell | Concurrent writers to *different* columns never interfere; a clear winner exists per column |
+| **CRDTExistence** | Add/remove-wins row marker | A delete can never silently win against a concurrent insert that preceded it |
+| **CRDTRow** | Keyed bag of column registers + existence marker | The atomic unit of storage, fingerprinting, and repair |
+| **VectorClock** | `node → sequence` map | Delta watermarks + the proof that a tombstone can be garbage-collected |
+| **Op** | Versioned, self-delimiting wire operation | Every delta carries its own timestamp and travels safely over any transport |
+| **Snapshot hash** | SHA-256 over the resolved view | The single number two replicas compare to ask "are we converged?" |
 
-```bash
-python self_check.py --adapter adapters.myteam:Engine --fk-policy tombstone --quick
-```
+## Replication & consistency
 
----
-
-## 📊 Official Anvil L3 Benchmark Evaluation
-
-The engine has been rigorously evaluated against the Anvil P-01 L3 Final Benchmark suite, testing extreme concurrency, chaos sync orderings, randomized property preservation, and high-density stress workloads.
-
-### Running the L3 Benchmark Runner
-
-To execute the official Anvil L3 evaluation suite and generate the submission report:
-
-```bash
-python run.py \
-  --adapter adapters.myteam:Engine \
-  --fk-policy tombstone \
-  --out l3_report.json
-```
-
-### Validated Benchmark Results
-
-Our CRDT Relational Engine achieves a validated L3 Final Score of **`0.9000 / 1.0000 (90.0%)`**.
-
-#### Detailed Score Breakdown
-
-| Evaluation Axis                | Score / Weight      | Status    | Details                                               |
-| :----------------------------- | :------------------ | :-------- | :---------------------------------------------------- |
-| **Core Score (L1/L2)**         | **1.0000 / 1.0000** | **100%**  | All core invariants passed                            |
-| ├── Convergence                | 0.25                | Passed    | All peers agree on canonical hash                     |
-| ├── Uniqueness (`users.email`) | 0.15                | Passed    | Live emails distinct across concurrent inserts        |
-| ├── Foreign Key (`tombstone`)  | 0.10                | Passed    | Declared FK policy (`tombstone`) verified             |
-| ├── Cell-Level Strict          | 0.20                | Passed    | Concurrent column updates correctly merged            |
-| ├── Order-Invariance (Chaos)   | 0.10                | Passed    | Permuted sync orders produce identical state          |
-| └── Randomized Invariants      | 0.15                | Passed    | Quiescence, idempotence, and preservation verified    |
-| **Stretch Score (L3 Hard)**    | **0.7500 / 1.0000** | **75.0%** | 3 out of 4 stretch scenarios passed                   |
-| ├── Composite Uniqueness       | 0.25                | Passed    | Multi-column constraints correctly enforced           |
-| ├── High-Density Uniqueness    | 0.25                | Passed    | Deterministic tie-breaking under heavy contention     |
-| ├── Long-Run Stress            | 0.25                | Passed    | Maintained integrity across 1,500 operations          |
-| └── Multi-Level FK Chain       | 0.00                | Failed    | Multi-level cascade expectation vs tombstone mismatch |
-| **Composite Final Score**      | **0.9000 / 1.0000** | **90.0%** | **(60% Core + 40% Stretch)**                          |
-
-The complete benchmark execution log and detailed assertion traces are saved in `l3_report.json`.
-
----
-
-## 📁 Project Folder Structure
+A sync round has three layers:
 
 ```text
-crdt-relational-engine/
-├── adapters/
-│   └── myteam.py             # CRDT Relational Engine Adapter interface
-├── Anvil-P-E/                # Official Anvil Benchmark Protocol & Council Releases
-│   ├── bench-p01-crdt/       # P-01 benchmark suite & harness
-│   ├── L3_PROTOCOL.md        # L3 evaluation protocol specifications
-│   └── README.md
-├── config/                   # Configuration files
-├── docs/                     # Documentation files
-├── examples/                 # Example scripts and usage
-├── scenarios/                # Benchmark test scenarios
-│   ├── stretch/              # L3 stretch scenarios (composite, multi-fk, high-density, long-run)
-│   ├── cell_level.py         # Pure concurrent column merge scenario
-│   ├── chaos.py              # Permuted sync orderings scenario
-│   ├── randomized.py         # Property-based random traces scenario
-│   └── reference.py          # Canonical 3-peer scenario
-├── scripts/                  # Utility scripts
-├── src/                      # Core CRDT Relational Engine Implementation
-│   ├── constraints/          # Primary Key, Unique Index, and FK conflict resolvers
-│   ├── core/                 # System constants and error definitions
-│   ├── crdt/                 # LWW-Element-Set CRDT and row merging logic
-│   ├── engine/               # Database engine and bootstrap logic
-│   ├── gc/                   # Garbage collector for tombstoned rows
-│   ├── ops/                  # Insert, Update, Delete operation definitions
-│   ├── query/                # Materialized views and Query executor
-│   ├── replication/          # Replica manager and Peer state tracker
-│   ├── schema/               # Table, Column, and FK schema definitions
-│   └── storage/              # Append-only OpLog, RowStore, MetadataStore, TombstoneStore
-├── tests/                    # Unit and Integration test suite
-│   ├── fixtures/             # Test data fixtures
-│   ├── integration/          # Integration test suites (partition merge, sync, etc.)
-│   └── unit/                 # Unit test suites (CRDT merge, GC, OpLog, etc.)
-├── adapter.py                # Base Adapter abstract class
-├── assertions.py             # Benchmark invariant checkers
-├── demo_real_world.py        # Real-world usage demo script
-├── harness.py                # Benchmark test harness
-├── l3_report.json            # Generated L3 benchmark report & score
-├── network_server.py         # Distributed peer networking server
-├── requirements.txt          # Python dependencies
-├── run.py                    # Main benchmark runner script
-├── self_check.py             # Engine self-verification script
-└── writeup.md                # Architectural writeup
+1. Delta exchange   scan_deltas(peer_clock) -> signed Op stream
+2. Anti-entropy     Merkle fingerprints -> rebuild rows whose digest disagrees
+3. Watermark fold   peer clock feeds the tombstone-GC stability tracker
 ```
 
----
+Step 1 is cheap and covers the common case. Step 2 exists because delta sync
+assumes *reliable delivery of every observed watermark* — a dropped packet or a
+long partition can leave a peer's clock "covering" a row it never actually
+materialized. The Merkle sweep fingerprints both sides and re-emits exactly
+those rows in full, which is what keeps chaos runs convergent.
 
-## 🏴‍☠️ Team & License
+Write conflict semantics per cell are last-writer-wins; per row they are
+add/remove-wins. Structural conflicts — two writers inserting the same PK, or
+deleting a parent a user still references — are resolved *deterministically*:
+any two replicas that reach the same raw state reach the same answers.
 
-### Built by Pixel Pirates
+## Configuring foreign keys
 
-Engineered for high-concurrency, partition tolerance, and seamless local-first collaboration.
+Foreign-key conflicts can't be left dangling. Pick one `FkPolicy` for the whole
+cluster when constructing the engine:
 
-```text
-   ____  _          _   ____  _           _
-  |  _ \(_)__  ____| | |  _ \(_)_ __ __ _| |_ ___ ___
-  | |_) | |\ \/ / _ \ | | |_) | | '__/ _` | __/ _ \ __|
-  |  __/| | >  <  __/ | |  __/| | | | (_| | ||  __/\__ \
-  |_|   |_|/_/\_\___|_| |_|   |_|_|  \__,_|\__\___||___/
+| Policy | Behavior |
+|---|---|
+| `TOMBSTONE` | Children survive; the FK keeps pointing at the deleted parent |
+| `ORPHAN_SYNTHESIZE` | A deterministic, `synthetic` placeholder parent is created |
+| `ORPHAN_QUARANTINE` | The child is staged into `<table>__quarantine` |
+| `CASCADE_PURGE` | Delete propagates to children only when the parent tombstone is *newer* than the child insert |
 
+## Internals
+
+### Wire protocol
+
+`proto/replication.proto` is the normative contract; `Op.to_wire` /
+`Op.from_wire` implement a versioned, self-delimiting binary codec:
+
+| Payload | Encoding |
+|---|---|
+| `HLC` | 12 bytes — `wall_time_ms u64 BE`, `counter u32 BE` (the replica id rides in the op envelope, not the clock) |
+| `CellValue` | Tagged union: string / int / float / bool / bytes / null, each with a length prefix where it needs one |
+| `DeltaOp` | `version + op-type tag`, node id, HLC, table, row id, column count, then each `(column name, CellValue)`; a `DeltaEnvelope` sets transport and Ed25519 signature |
+| `VectorClock` | `>` count, then `node → seq` (`str u16`, `seq u64`) |
+
+### Write-ahead log
+
+| Field | Type | Bytes |
+|---|---|---|
+| magic | `CRDTWAL\x01` | 8 |
+| frame length | `u32 BE` | 4 |
+| frame crc32 | `u32 BE` | 4 |
+| frame payload | `Op.to_wire()` | n |
+
+Recovery replays frames until the first framing/checksum violation. A partial
+tail write is treated as end-of-log rather than corruption.
+
+## Deterministic chaos testing
+
+`tests/test_dst_chaos.py` is the engine's stress test. Five replicas run scripted
+local mutations through **network partitions, fragment graphs, clock skew,
+duplicated and shuffled deltas, signed sync, and WAL crash-restart**; then
+every replica must produce an identical `snapshot_hash()`, keep `email` unique
+across replicas, and satisfy every foreign key.
+
+```bash
+python -m pytest tests/test_dst_chaos.py -q                       # default scale
+CRDT_CHAOS_OPS=200 python -m pytest tests/test_dst_chaos.py -q    # crank it up
 ```
 
-### License
+Continuous integration runs the full suite and a `CRDT_CHAOS_OPS=80` chaos pass
+on Python 3.11, 3.12, and 3.13 for every push and pull request (see
+`.github/workflows/ci.yml`).
 
-This project is licensed under the **MIT License**. See the [LICENSE](LICENSE) file for details.
+## Project layout
 
-Copyright (c) 2026 **Pixel Pirates**
+```
+src/crdtengine/
+  types/          HLC, VectorClock, CellValue/LWWRegister, Op, CRDTRow, schemas
+  storage/        StorageEngine (ABC), MemoryEngine, SQLiteEngine, WAL
+  engine/         merge, constraints, gc, database (facade + crash replay)
+  replication/    auth (Ed25519), merkle, sync (delta + envelopes), anti_entropy
+proto/            replication.proto        # normative wire contract
+tests/            unit, integration, and the DST chaos suite
+```
+
+## Contributing
+
+1. Fork and create a feature branch.
+2. Add a failing test — this engine only changes through tests.
+3. Keep everything deterministic; no wall-clock or RNG dependence in logic.
+4. Run `python -m pytest -q` and the chaos suite locally.
+5. Open a pull request. CI verifies the full matrix before merge.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

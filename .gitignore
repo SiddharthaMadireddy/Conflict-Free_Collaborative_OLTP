@@ -1,37 +1,22 @@
-# Python cache and virtual environments
 __pycache__/
-*.pyc
-*.pyo
-*.pyd
-.Python
-env/
-venv/
-.venv/
-env.bak/
-venv.bak/
-
-# Test and benchmark artifacts
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
 .pytest_cache/
-.coverage
-htmlcov/
-outputs/logs/
-outputs/benchmark-results/
+.mypy_cache/
+.ruff_cache/
+
+# Data directories
 data/
 data_*/
-report.json
-l3_sample.json
 
-# IDE and OS files
+# Tooling
 .vscode/
 .idea/
-*.suo
-*.ntvs*
-*.njsproj
-*.sln
-*.sw?
+*.swp
+*.swo
+*~
 .DS_Store
 Thumbs.db
-
-# Anvil Council files (ignore all Anvil-P-E except bench-p01-crdt)
-Anvil-P-E/*
-!Anvil-P-E/bench-p01-crdt/

@@ -1,0 +1,126 @@
+// replication.protocol schema // replication protocol reference
+// The CRDT relational engine ships a versioned binary wire codec whose
+// layout mirrors this schema 1:1 (see crdtengine.types / op.to_wire).
+// This document is the normative wire contract for interop.
+
+syntax = "proto3";
+
+package crdt.replication;
+
+// ---------------------------------------------------------------------------
+// HLC: hybrid logical clock (12-byte payload in the binary codec)
+// ---------------------------------------------------------------------------
+message HLC {
+  uint64 wall_time_ms = 1;   // physical component (ms since epoch)
+  uint32 counter = 2;        // logical component (per replica)
+  string node_id = 3;        // replica UUID
+}
+
+// ---------------------------------------------------------------------------
+// Vector clock for causal boundaries / stability horizons
+// ---------------------------------------------------------------------------
+message VectorClockEntry {
+  string node_id = 1;
+  uint64 seq = 2;
+}
+
+message VectorClock {
+  repeated VectorClockEntry entries = 1;
+}
+
+// ---------------------------------------------------------------------------
+// Cell values
+// ---------------------------------------------------------------------------
+enum CellKind {
+  CELL_KIND_UNSPECIFIED = 0;
+  CELL_KIND_STRING      = 1;
+  CELL_KIND_INT         = 2;
+  CELL_KIND_FLOAT       = 3;
+  CELL_KIND_BOOL        = 4;
+  CELL_KIND_BYTES       = 5;
+  CELL_KIND_NULL        = 6;
+}
+
+message CellValue {
+  CellKind kind = 1;
+  oneof payload {
+    string string_val = 2;
+    int64  int_val    = 3;
+    double float_val  = 4;
+    bool   bool_val   = 5;
+    bytes  bytes_val  = 6;
+  }
+}
+
+message LWWRegister {
+  CellValue value     = 1;
+  HLC       timestamp = 2;
+}
+
+// ---------------------------------------------------------------------------
+// Delta operations (the unit of replication)
+// ---------------------------------------------------------------------------
+enum OpType {
+  OP_TYPE_UNSPECIFIED = 0;
+  OP_TYPE_INSERT      = 1;
+  OP_TYPE_UPDATE      = 2;
+  OP_TYPE_DELETE      = 3;
+}
+
+message DeltaOp {
+  string             op_id    = 1;
+  OpType             op_type  = 2;
+  string             table    = 3;
+  string             row_id   = 4;
+  map<string, CellValue> data = 5;   // full-state payload for the row
+  HLC                timestamp = 6;
+  bytes              signature = 7; // Ed25519 (64 bytes) over encoded DeltaOp
+}
+
+// ---------------------------------------------------------------------------
+// Delta sync exchange
+// ---------------------------------------------------------------------------
+message SyncRequest {
+  VectorClock peer_clock = 1;   // deltas requested since this clock
+  string      node_id    = 2;
+}
+
+message SyncResponse {
+  repeated DeltaOp deltas       = 1;
+  VectorClock      sender_clock = 2;
+}
+
+// ---------------------------------------------------------------------------
+// Merkle anti-entropy
+// ---------------------------------------------------------------------------
+message AntiEntropyRequest {
+  bytes       root       = 1;    // sha256 merkle root of this replica
+  string      node_id    = 2;
+  VectorClock local_clock = 3;
+}
+
+message AntiEntropyResponse {
+  repeated DeltaOp deltas       = 1;
+  VectorClock      sender_clock = 2;
+  repeated bytes   missing_keys = 3;
+}
+
+// ---------------------------------------------------------------------------
+// Stability horizon notification
+// ---------------------------------------------------------------------------
+message StabilityHorizon {
+  VectorClock horizon          = 1;
+  uint64      stable_wall_time = 2;
+}
+
+// ---------------------------------------------------------------------------
+// Service surface (gRPC transport; the same handlers back in-process sync)
+// ---------------------------------------------------------------------------
+service ReplicationService {
+  // Pull any deltas A has not yet observed (state delta extraction).
+  rpc SyncSync(SyncRequest) returns (SyncResponse);
+  // Bidirectional delta stream (push + ack).
+  rpc StreamDeltas(stream DeltaOp) returns (stream DeltaOp);
+  // Periodic Merkle fingerprint reconciliation.
+  rpc AntiEntropy(AntiEntropyRequest) returns (AntiEntropyResponse);
+}
